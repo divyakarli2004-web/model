@@ -1,0 +1,469 @@
+import { useState, useRef, useCallback } from “react”;
+
+const COLORS = {
+bg: “#0a0a0f”,
+surface: “#111118”,
+card: “#16161f”,
+border: “#1e1e2e”,
+accent: “#00ff88”,
+accentDim: “#00ff8820”,
+accentBorder: “#00ff8840”,
+warn: “#ffaa00”,
+error: “#ff4466”,
+info: “#44aaff”,
+purple: “#aa44ff”,
+text: “#e0e0f0”,
+muted: “#666680”,
+dim: “#333348”,
+};
+
+const SYSTEM_PROMPT = `You are an elite code analysis engine — precise, exhaustive, and surgical. When given code or a URL, you must:
+
+1. SCAN for ALL bugs: syntax errors, logic flaws, null pointer risks, race conditions, memory leaks, security vulnerabilities (XSS, SQLi, CSRF, etc.), performance bottlenecks, deprecated APIs, unused variables, infinite loops, off-by-one errors, type mismatches.
+1. OUTPUT a JSON object ONLY with this exact shape:
+   {
+   “language”: “detected language or type”,
+   “summary”: “1-2 sentence overview”,
+   “severity”: “critical|high|medium|low”,
+   “stats”: { “bugs”: N, “warnings”: N, “suggestions”: N, “linesScanned”: N },
+   “issues”: [
+   {
+   “id”: “BUG-001”,
+   “type”: “bug|warning|suggestion”,
+   “severity”: “critical|high|medium|low”,
+   “title”: “short title”,
+   “description”: “detailed explanation”,
+   “line”: “line number or range or null”,
+   “original”: “the problematic code snippet”,
+   “fixed”: “the corrected code snippet”,
+   “category”: “Security|Logic|Performance|Style|Deprecated|Memory|Concurrency|Other”
+   }
+   ],
+   “improvedCode”: “the FULL improved version of the code with ALL fixes applied”,
+   “improvementNotes”: “what was changed and why”
+   }
+
+Return ONLY valid JSON. No markdown, no explanation outside JSON.`;
+
+const IMPROVE_PROMPT = `You are an elite software architect. Take the already-fixed code and MAXIMIZE it:
+
+- Apply best practices and design patterns
+- Optimize for performance, readability, and maintainability
+- Add proper error handling, logging stubs, and documentation comments
+- Modernize syntax to current standards
+- Add type safety where possible
+- Refactor for clean architecture
+
+Return ONLY JSON with this shape:
+{
+“improvedCode”: “the fully optimized code”,
+“changes”: [“list of specific improvements made”],
+“qualityScore”: { “before”: N, “after”: N },
+“summary”: “brief summary of improvements”
+}`;
+
+function SeverityBadge({ severity }) {
+const map = {
+critical: { bg: “#ff446620”, border: “#ff4466”, text: “#ff4466”, label: “CRITICAL” },
+high: { bg: “#ff880020”, border: “#ff8800”, text: “#ff8800”, label: “HIGH” },
+medium: { bg: “#ffaa0020”, border: “#ffaa00”, text: “#ffaa00”, label: “MEDIUM” },
+low: { bg: “#44aaff20”, border: “#44aaff”, text: “#44aaff”, label: “LOW” },
+};
+const s = map[severity] || map.low;
+return (
+<span style={{
+fontSize: “10px”, fontWeight: 700, letterSpacing: “1.5px”,
+padding: “2px 8px”, borderRadius: “3px”,
+background: s.bg, border: `1px solid ${s.border}`, color: s.text,
+fontFamily: “‘JetBrains Mono’, monospace”
+}}>{s.label}</span>
+);
+}
+
+function TypeBadge({ type }) {
+const map = {
+bug: { bg: “#ff446615”, color: “#ff7799”, icon: “🐛” },
+warning: { bg: “#ffaa0015”, color: “#ffcc44”, icon: “⚠️” },
+suggestion: { bg: “#44aaff15”, color: “#77ccff”, icon: “💡” },
+};
+const s = map[type] || map.suggestion;
+return (
+<span style={{
+fontSize: “11px”, padding: “2px 8px”, borderRadius: “3px”,
+background: s.bg, color: s.color, fontWeight: 600
+}}>{s.icon} {type}</span>
+);
+}
+
+function CodeBlock({ code, label, lang }) {
+const [copied, setCopied] = useState(false);
+const copy = () => {
+navigator.clipboard.writeText(code).then(() => {
+setCopied(true);
+setTimeout(() => setCopied(false), 2000);
+});
+};
+return (
+<div style={{ marginTop: 8 }}>
+{label && <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 4, fontFamily: “monospace”, textTransform: “uppercase”, letterSpacing: “1px” }}>{label}</div>}
+<div style={{ position: “relative” }}>
+<pre style={{
+background: “#080810”, border: `1px solid ${COLORS.dim}`, borderRadius: 6,
+padding: “12px 14px”, overflowX: “auto”, fontSize: 12,
+fontFamily: “‘JetBrains Mono’, ‘Fira Code’, monospace”,
+color: “#c8c8e8”, margin: 0, whiteSpace: “pre-wrap”, wordBreak: “break-all”, lineHeight: 1.6,
+maxHeight: 240
+}}>{code}</pre>
+<button onClick={copy} style={{
+position: “absolute”, top: 8, right: 8,
+background: copied ? COLORS.accentDim : “#1a1a28”,
+border: `1px solid ${copied ? COLORS.accent : COLORS.dim}`,
+borderRadius: 4, color: copied ? COLORS.accent : COLORS.muted,
+fontSize: 11, padding: “3px 10px”, cursor: “pointer”, fontFamily: “monospace”
+}}>{copied ? “✓ Copied” : “Copy”}</button>
+</div>
+</div>
+);
+}
+
+function StatCard({ label, value, color }) {
+return (
+<div style={{
+flex: 1, background: COLORS.card, border: `1px solid ${COLORS.border}`,
+borderRadius: 8, padding: “14px 16px”, textAlign: “center”
+}}>
+<div style={{ fontSize: 28, fontWeight: 800, color: color, fontFamily: “monospace” }}>{value}</div>
+<div style={{ fontSize: 11, color: COLORS.muted, marginTop: 2, letterSpacing: “0.5px” }}>{label}</div>
+</div>
+);
+}
+
+function IssueCard({ issue }) {
+const [open, setOpen] = useState(false);
+return (
+<div style={{
+background: COLORS.card, border: `1px solid ${COLORS.border}`,
+borderRadius: 8, overflow: “hidden”, marginBottom: 8,
+transition: “border-color 0.2s”,
+borderLeftWidth: 3,
+borderLeftColor: issue.type === “bug” ? COLORS.error : issue.type === “warning” ? COLORS.warn : COLORS.info
+}}>
+<div
+onClick={() => setOpen(!open)}
+style={{
+display: “flex”, alignItems: “center”, gap: 10, padding: “12px 16px”,
+cursor: “pointer”, userSelect: “none”
+}}
+>
+<span style={{ color: COLORS.muted, fontSize: 11, fontFamily: “monospace”, minWidth: 60 }}>{issue.id}</span>
+<TypeBadge type={issue.type} />
+<SeverityBadge severity={issue.severity} />
+<span style={{ color: COLORS.text, fontSize: 13, flex: 1, fontWeight: 500 }}>{issue.title}</span>
+{issue.line && <span style={{ color: COLORS.muted, fontSize: 11, fontFamily: “monospace” }}>L{issue.line}</span>}
+<span style={{ color: COLORS.muted, fontSize: 10 }}>{open ? “▲” : “▼”}</span>
+<span style={{
+fontSize: 10, padding: “1px 7px”, borderRadius: 3,
+background: COLORS.dim, color: COLORS.muted
+}}>{issue.category}</span>
+</div>
+{open && (
+<div style={{ padding: “0 16px 16px”, borderTop: `1px solid ${COLORS.dim}` }}>
+<p style={{ color: “#aaa8cc”, fontSize: 13, lineHeight: 1.6, margin: “12px 0 8px” }}>{issue.description}</p>
+{issue.original && <CodeBlock code={issue.original} label="❌ Problematic Code" />}
+{issue.fixed && <CodeBlock code={issue.fixed} label="✅ Fixed Code" />}
+</div>
+)}
+</div>
+);
+}
+
+export default function App() {
+const [tab, setTab] = useState(“code”); // code | url
+const [code, setCode] = useState(””);
+const [url, setUrl] = useState(””);
+const [file, setFile] = useState(null);
+const [loading, setLoading] = useState(false);
+const [stage, setStage] = useState(””);
+const [result, setResult] = useState(null);
+const [error, setError] = useState(””);
+const [viewTab, setViewTab] = useState(“issues”); // issues | fixed | improved
+const [improving, setImproving] = useState(false);
+const [improvement, setImprovement] = useState(null);
+const [filterType, setFilterType] = useState(“all”);
+const fileRef = useRef();
+
+const handleFile = (e) => {
+const f = e.target.files[0];
+if (!f) return;
+setFile(f);
+const reader = new FileReader();
+reader.onload = (ev) => setCode(ev.target.result);
+reader.readAsText(f);
+};
+
+const analyze = useCallback(async () => {
+const input = tab === “url” ? url : code;
+if (!input.trim()) { setError(“Please provide code, a URL, or upload a file.”); return; }
+setLoading(true); setError(””); setResult(null); setImprovement(null);
+
+```
+try {
+  let content = input;
+  if (tab === "url") {
+    setStage("Fetching URL...");
+    content = `Analyze this URL for bugs: ${url}`;
+  } else {
+    setStage("Scanning code...");
+  }
+
+  setStage("Running AI analysis...");
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 8000,
+      system: SYSTEM_PROMPT,
+      messages: [{ role: "user", content: `Analyze this code:\n\n${content}` }],
+    }),
+  });
+
+  const data = await res.json();
+  const text = data.content?.map(b => b.text || "").join("") || "";
+  const clean = text.replace(/```json|```/g, "").trim();
+  const parsed = JSON.parse(clean);
+  setResult(parsed);
+  setViewTab("issues");
+} catch (e) {
+  setError("Analysis failed: " + (e.message || "Unknown error"));
+} finally {
+  setLoading(false);
+  setStage("");
+}
+```
+
+}, [tab, code, url]);
+
+const improve = useCallback(async () => {
+if (!result?.improvedCode) return;
+setImproving(true);
+try {
+const res = await fetch(“https://api.anthropic.com/v1/messages”, {
+method: “POST”,
+headers: { “Content-Type”: “application/json” },
+body: JSON.stringify({
+model: “claude-sonnet-4-20250514”,
+max_tokens: 6000,
+system: IMPROVE_PROMPT,
+messages: [{ role: “user”, content: `Optimize this code:\n\n${result.improvedCode}` }],
+}),
+});
+const data = await res.json();
+const text = data.content?.map(b => b.text || “”).join(””) || “”;
+const clean = text.replace(/`json|`/g, “”).trim();
+const parsed = JSON.parse(clean);
+setImprovement(parsed);
+setViewTab(“improved”);
+} catch (e) {
+setError(“Improvement failed: “ + e.message);
+} finally {
+setImproving(false);
+}
+}, [result]);
+
+const filteredIssues = result?.issues?.filter(i => filterType === “all” || i.type === filterType) || [];
+
+const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };
+filteredIssues.sort((a, b) => (severityOrder[a.severity] ?? 4) - (severityOrder[b.severity] ?? 4));
+
+return (
+<div style={{
+minHeight: “100vh”, background: COLORS.bg, color: COLORS.text,
+fontFamily: “‘Inter’, ‘Segoe UI’, sans-serif”,
+}}>
+<style>{`@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap'); * { box-sizing: border-box; } ::-webkit-scrollbar { width: 6px; height: 6px; } ::-webkit-scrollbar-track { background: #0a0a0f; } ::-webkit-scrollbar-thumb { background: #333348; border-radius: 3px; } textarea:focus, input:focus { outline: none; } .scan-btn:hover { background: #00ff88 !important; color: #000 !important; transform: translateY(-1px); } .scan-btn:active { transform: translateY(0); } .tab-btn:hover { border-color: #00ff8880 !important; color: #ccc !important; } @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} } @keyframes scan { 0%{transform:translateY(-100%)} 100%{transform:translateY(400%)} } @keyframes spin { to{transform:rotate(360deg)} } @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }`}</style>
+
+```
+  {/* Header */}
+  <div style={{
+    borderBottom: `1px solid ${COLORS.border}`,
+    padding: "16px 32px", display: "flex", alignItems: "center", gap: 16,
+    background: `linear-gradient(90deg, ${COLORS.surface} 0%, ${COLORS.bg} 100%)`
+  }}>
+    <div style={{
+      width: 36, height: 36, borderRadius: 8,
+      background: `linear-gradient(135deg, ${COLORS.accent}, #0088ff)`,
+      display: "flex", alignItems: "center", justifyContent: "center",
+      fontSize: 18
+    }}>🔬</div>
+    <div>
+      <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.3px" }}>
+        BugScan <span style={{ color: COLORS.accent }}>AI</span>
+      </div>
+      <div style={{ fontSize: 11, color: COLORS.muted, letterSpacing: "0.5px" }}>INTELLIGENT CODE ANALYSIS & REPAIR</div>
+    </div>
+    <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+      {[
+        { label: "Code", val: "code", icon: "⌨️" },
+        { label: "URL", val: "url", icon: "🌐" },
+        { label: "File", val: "file", icon: "📁" },
+      ].map(t => (
+        <button key={t.val} className="tab-btn" onClick={() => { setTab(t.val === "file" ? "code" : t.val); if (t.val === "file") fileRef.current?.click(); }}
+          style={{
+            background: tab === t.val ? COLORS.accentDim : "transparent",
+            border: `1px solid ${tab === t.val ? COLORS.accent : COLORS.dim}`,
+            borderRadius: 6, color: tab === t.val ? COLORS.accent : COLORS.muted,
+            padding: "6px 14px", fontSize: 12, cursor: "pointer",
+            fontWeight: tab === t.val ? 600 : 400, transition: "all 0.2s"
+          }}>{t.icon} {t.label}</button>
+      ))}
+      <input ref={fileRef} type="file" style={{ display: "none" }} onChange={handleFile} />
+    </div>
+  </div>
+
+  <div style={{ display: "flex", minHeight: "calc(100vh - 69px)" }}>
+    {/* Input Panel */}
+    <div style={{
+      width: 420, flexShrink: 0, borderRight: `1px solid ${COLORS.border}`,
+      display: "flex", flexDirection: "column", background: COLORS.surface
+    }}>
+      <div style={{ flex: 1, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
+        {tab === "url" ? (
+          <div>
+            <label style={{ fontSize: 11, color: COLORS.muted, letterSpacing: "1px", textTransform: "uppercase" }}>Website URL</label>
+            <input value={url} onChange={e => setUrl(e.target.value)}
+              placeholder="https://example.com"
+              style={{
+                width: "100%", marginTop: 6, background: COLORS.card, border: `1px solid ${COLORS.border}`,
+                borderRadius: 6, color: COLORS.text, padding: "10px 12px", fontSize: 13, fontFamily: "monospace"
+              }} />
+          </div>
+        ) : (
+          <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+              <label style={{ fontSize: 11, color: COLORS.muted, letterSpacing: "1px", textTransform: "uppercase" }}>
+                {file ? `📄 ${file.name}` : "Paste Code"}
+              </label>
+              {code && <button onClick={() => { setCode(""); setFile(null); setResult(null); }}
+                style={{ fontSize: 11, color: COLORS.muted, background: "none", border: "none", cursor: "pointer", padding: 0 }}>Clear</button>}
+            </div>
+            <textarea value={code} onChange={e => setCode(e.target.value)}
+              placeholder={`Paste any code here...\n\n• JavaScript / TypeScript\n• Python / Ruby / Go\n• Java / C++ / C#\n• HTML / CSS\n• PHP / SQL\n• Any language!`}
+              style={{
+                flex: 1, minHeight: 340, width: "100%", background: COLORS.card,
+                border: `1px solid ${COLORS.border}`, borderRadius: 6, color: "#c8c8e8",
+                padding: "12px 14px", fontSize: 12, fontFamily: "'JetBrains Mono', monospace",
+                resize: "none", lineHeight: 1.6
+              }} />
+          </div>
+        )}
+
+        {error && (
+          <div style={{
+            background: "#ff446610", border: `1px solid ${COLORS.error}`,
+            borderRadius: 6, padding: "10px 14px", fontSize: 12, color: "#ff8899"
+          }}>⚠️ {error}</div>
+        )}
+
+        <button className="scan-btn" onClick={analyze} disabled={loading}
+          style={{
+            background: loading ? COLORS.dim : COLORS.accentDim,
+            border: `1px solid ${loading ? COLORS.dim : COLORS.accent}`,
+            borderRadius: 8, color: loading ? COLORS.muted : COLORS.accent,
+            padding: "12px", fontSize: 14, fontWeight: 700, cursor: loading ? "not-allowed" : "pointer",
+            letterSpacing: "0.5px", transition: "all 0.2s", width: "100%"
+          }}>
+          {loading ? (
+            <span style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
+              <span style={{ display: "inline-block", width: 14, height: 14, border: `2px solid ${COLORS.muted}`, borderTopColor: COLORS.accent, borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
+              {stage || "Analyzing..."}
+            </span>
+          ) : "🔬 Scan & Repair Code"}
+        </button>
+
+        {result && (
+          <button onClick={improve} disabled={improving}
+            style={{
+              background: improving ? COLORS.dim : "#aa44ff15",
+              border: `1px solid ${improving ? COLORS.dim : COLORS.purple}`,
+              borderRadius: 8, color: improving ? COLORS.muted : COLORS.purple,
+              padding: "11px", fontSize: 13, fontWeight: 700, cursor: improving ? "not-allowed" : "pointer",
+              letterSpacing: "0.5px", transition: "all 0.2s", width: "100%"
+            }}>
+            {improving ? (
+              <span style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
+                <span style={{ display: "inline-block", width: 14, height: 14, border: `2px solid ${COLORS.dim}`, borderTopColor: COLORS.purple, borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
+                Optimizing...
+              </span>
+            ) : "✨ Improvise & Optimize Code"}
+          </button>
+        )}
+      </div>
+
+      {/* Tips */}
+      <div style={{ padding: "12px 20px", borderTop: `1px solid ${COLORS.border}` }}>
+        <div style={{ fontSize: 11, color: COLORS.muted, lineHeight: 1.7 }}>
+          <div style={{ color: COLORS.dim, marginBottom: 4, letterSpacing: "1px", fontSize: 10, textTransform: "uppercase" }}>Detects</div>
+          {["Security vulnerabilities", "Logic errors & bugs", "Memory leaks", "Performance issues", "Deprecated APIs", "Type mismatches"].map(t => (
+            <div key={t} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span style={{ color: COLORS.accent, fontSize: 8 }}>◆</span> {t}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    {/* Results Panel */}
+    <div style={{ flex: 1, overflow: "auto", padding: 24 }}>
+      {!result && !loading && (
+        <div style={{
+          height: "100%", display: "flex", flexDirection: "column",
+          alignItems: "center", justifyContent: "center", gap: 16, opacity: 0.4
+        }}>
+          <div style={{ fontSize: 64 }}>🔬</div>
+          <div style={{ fontSize: 16, color: COLORS.muted, textAlign: "center" }}>
+            Paste code or enter a URL<br />
+            <span style={{ fontSize: 13 }}>AI will scan, fix, and optionally optimize it</span>
+          </div>
+        </div>
+      )}
+
+      {loading && (
+        <div style={{
+          display: "flex", flexDirection: "column", alignItems: "center",
+          justifyContent: "center", height: "60vh", gap: 24
+        }}>
+          <div style={{ position: "relative", width: 80, height: 80 }}>
+            <div style={{
+              width: 80, height: 80, borderRadius: "50%",
+              border: `2px solid ${COLORS.dim}`, borderTopColor: COLORS.accent,
+              animation: "spin 1s linear infinite", position: "absolute"
+            }} />
+            <div style={{
+              position: "absolute", inset: 0, display: "flex",
+              alignItems: "center", justifyContent: "center", fontSize: 24
+            }}>🔬</div>
+          </div>
+          <div style={{ textAlign: "center" }}>
+            <div style={{ fontSize: 16, fontWeight: 600, color: COLORS.accent, animation: "pulse 1.5s ease-in-out infinite" }}>
+              {stage}
+            </div>
+            <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 6 }}>Running deep scan...</div>
+          </div>
+        </div>
+      )}
+
+      {result && (
+        <div style={{ animation: "fadeIn 0.4s ease" }}>
+          {/* Header */}
+          <div style={{ marginBottom: 20 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8, flexWrap: "wrap" }}>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>Scan Results</h2>
+              <SeverityBadge severity={result.severity} />
+              <span style={{
+                fontSize: 11, padding: "3px 10px", borderRadius: 4,
+                background: COLORS.accentDim, color: COLORS.accent,
+                border: `1px solid ${COLORS.accentBorder}`, fontFamily: "monospace"
+              }}>{result.language}</span>
+            </div>
+            <p style={{ color: "#aaa8sz
